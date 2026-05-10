@@ -55,6 +55,7 @@ interface ScannedCard {
 
 export class CardStore {
   private scanCache: ScannedCard[] | null = null;
+  private pathCache: Map<string, string> | null = null;
 
   constructor(
     public readonly cardsDir: string,
@@ -65,6 +66,7 @@ export class CardStore {
   /** Invalidate scan cache after writes/deletes */
   invalidateCache(): void {
     this.scanCache = null;
+    this.pathCache = null;
   }
 
   async scanAll(): Promise<ScannedCard[]> {
@@ -72,6 +74,7 @@ export class CardStore {
     const results: ScannedCard[] = [];
     await this.walkDir(this.cardsDir, results);
     this.scanCache = results;
+    this.pathCache = new Map(results.map((card) => [card.slug, card.path]));
     return results;
   }
 
@@ -104,10 +107,9 @@ export class CardStore {
   }
 
   async resolve(slug: string): Promise<string | null> {
-    const cards = await this.scanAll();
+    await this.scanAll();
     const normalised = slug.replace(/\\/g, "/");
-    const found = cards.find((c) => c.slug === normalised);
-    return found?.path ?? null;
+    return this.pathCache?.get(normalised) ?? null;
   }
 
   /**

@@ -39,13 +39,28 @@ interface SearchResult {
   totalCount?: number;
 }
 
+interface SearchCard {
+  slug: string;
+  store: CardStore;
+  dirPrefix: string;
+}
+
+interface MetadataCard extends SearchCard {
+  data: Record<string, unknown>;
+  content: string;
+  title: string;
+}
+
+interface PresentationCard extends MetadataCard {
+  links: string[];
+  firstParagraph: string;
+}
+
 export async function searchCommand(store: CardStore, query: string | undefined, options: SearchOptions = {}): Promise<SearchResult> {
-  // Gather all stores to search
   const storesToSearch: Array<{ store: CardStore; dirPrefix: string }> = [
     { store, dirPrefix: "cards" }
   ];
 
-  // Add additional search directories if --all is set
   if (options.all && options.config?.searchDirs && options.config.searchDirs.length > 0 && options.memexHome) {
     const archiveDir = join(options.memexHome, "archive");
     for (const searchDir of options.config.searchDirs) {
@@ -56,11 +71,9 @@ export async function searchCommand(store: CardStore, query: string | undefined,
     }
   }
 
-  // Only prefix slugs if we're actually searching multiple directories
   const shouldPrefix = storesToSearch.length > 1;
 
-  // Collect all cards from all stores
-  let allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }> = [];
+  const allCards: SearchCard[] = [];
   for (const { store: s, dirPrefix } of storesToSearch) {
     const cards = await s.scanAll();
     for (const card of cards) {
@@ -70,58 +83,104 @@ export async function searchCommand(store: CardStore, query: string | undefined,
 
   if (allCards.length === 0) return { output: "", exitCode: 0 };
 
-  // Apply manifest pre-filter
-  if (options.filter) {
-    allCards = await filterByManifest(allCards, options.filter);
-    if (allCards.length === 0) return { output: "", exitCode: 0 };
+  if (!query && !options.filter) {
+    return listCards(allCards, shouldPrefix, options.limit);
   }
 
-  // Semantic search path
+  const loadedCards = await loadMetadataCards(allCards);
+  const filteredCards = options.filter
+    ? loadedCards.filter((card) => matchesFilter(card.data, options.filter!))
+    : loadedCards;
+  if (filteredCards.length === 0) return { output: "", exitCode: 0 };
+
   if (query && options.semantic) {
-    return semanticSearch(query, allCards, shouldPrefix, options);
+    return semanticSearch(query, filteredCards, shouldPrefix, options);
   }
 
-  // No query: list all cards (with limit)
   if (!query) {
-    const rawLimit = options.limit ?? DEFAULT_LIMIT;
-    const limit = rawLimit < 0 ? DEFAULT_LIMIT : rawLimit;
-    const toProcess = limit > 0 ? allCards.slice(0, limit) : [];
-    const items = await Promise.all(
-      toProcess.map(async (c) => {
-        const raw = await c.store.readCard(c.slug);
-        const { data } = parseFrontmatter(raw);
-        const prefixedSlug = shouldPrefix ? `${c.dirPrefix}/${c.slug}` : c.slug;
-        return { slug: prefixedSlug, title: String(data.title || c.slug) };
-      })
-    );
-    let output = formatCardList(items);
-    if (allCards.length > toProcess.length) {
-      output += `\n\n(${toProcess.length} of ${allCards.length} cards shown. Use \`memex search <keyword>\` to narrow results.)`;
-    }
-    return { output, exitCode: 0, totalCount: allCards.length };
+    return listLoadedCards(filteredCards, shouldPrefix, options.limit);
   }
 
-  // With query: keyword search body only (strip frontmatter before matching)
-  return keywordSearch(query, allCards, shouldPrefix, options);
+  return keywordSearch(query, filteredCards, shouldPrefix, options);
 }
 
-// --- Manifest pre-filter ---
+function prefixedSlug(card: SearchCard, shouldPrefix: boolean): string {
+  return shouldPrefix ? `${card.dirPrefix}/${card.slug}` : card.slug;
+}
 
-async function filterByManifest(
-  allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }>,
-  filter: ManifestFilter,
-): Promise<Array<{ slug: string; store: CardStore; dirPrefix: string }>> {
-  const results: Array<{ slug: string; store: CardStore; dirPrefix: string }> = [];
+function normalizeLimit(rawLimit?: number): number {
+  const limit = rawLimit ?? DEFAULT_LIMIT;
+  return limit < 0 ? DEFAULT_LIMIT : limit;
+}
 
-  for (const card of allCards) {
+async function listCards(cards: SearchCard[], shouldPrefix: boolean, rawLimit?: number): Promise<SearchResult> {
+  const limit = normalizeLimit(rawLimit);
+  const toProcess = limit > 0 ? cards.slice(0, limit) : [];
+  const items = await Promise.all(toProcess.map(async (card) => {
     const raw = await card.store.readCard(card.slug);
     const { data } = parseFrontmatter(raw);
+    return {
+      slug: prefixedSlug(card, shouldPrefix),
+      title: String(data.title || card.slug),
+    };
+  }));
 
-    if (!matchesFilter(data, filter)) continue;
-    results.push(card);
+  let output = formatCardList(items);
+  if (cards.length > toProcess.length) {
+    output += `\n\n(${toProcess.length} of ${cards.length} cards shown. Use \`memex search <keyword>\` to narrow results.)`;
   }
+  return { output, exitCode: 0, totalCount: cards.length };
+}
 
-  return results;
+function listLoadedCards(cards: MetadataCard[], shouldPrefix: boolean, rawLimit?: number): SearchResult {
+  const limit = normalizeLimit(rawLimit);
+  const toProcess = limit > 0 ? cards.slice(0, limit) : [];
+  const items = toProcess.map((card) => ({
+    slug: prefixedSlug(card, shouldPrefix),
+    title: card.title,
+  }));
+
+  let output = formatCardList(items);
+  if (cards.length > toProcess.length) {
+    output += `\n\n(${toProcess.length} of ${cards.length} cards shown. Use \`memex search <keyword>\` to narrow results.)`;
+  }
+  return { output, exitCode: 0, totalCount: cards.length };
+}
+
+async function loadMetadataCards(cards: SearchCard[]): Promise<MetadataCard[]> {
+  return Promise.all(cards.map(async (card) => {
+    const raw = await card.store.readCard(card.slug);
+    const { data, content } = parseFrontmatter(raw);
+    const title = String(data.title || card.slug);
+    return {
+      ...card,
+      data,
+      content,
+      title,
+    };
+  }));
+}
+
+function toPresentationCard(card: MetadataCard): PresentationCard {
+  const links = extractLinks(card.content);
+  const paragraphs = card.content.trim().split(/\n\n+/);
+  const firstParagraph = paragraphs[0]?.trim() || "";
+  return {
+    ...card,
+    links,
+    firstParagraph,
+  };
+}
+
+function buildTokenRegexes(query: string): { escapedTokens: string[]; allMatchRegexes: RegExp[]; countRegexes: RegExp[]; lineRegex: RegExp } {
+  const tokens = query.split(/\s+/).filter(Boolean);
+  const escapedTokens = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return {
+    escapedTokens,
+    allMatchRegexes: escapedTokens.map((t) => new RegExp(t, "i")),
+    countRegexes: escapedTokens.map((t) => new RegExp(t, "gi")),
+    lineRegex: new RegExp(escapedTokens[0], "i"),
+  };
 }
 
 function toDateString(val: unknown): string {
@@ -131,7 +190,6 @@ function toDateString(val: unknown): string {
 }
 
 function matchesFilter(data: Record<string, unknown>, filter: ManifestFilter): boolean {
-  // Category: exact match (case-insensitive)
   if (filter.category) {
     const val = data.category;
     if (typeof val !== "string" || val.toLowerCase() !== filter.category.toLowerCase()) {
@@ -139,7 +197,6 @@ function matchesFilter(data: Record<string, unknown>, filter: ManifestFilter): b
     }
   }
 
-  // Tag: check if filter value appears in tags (array or comma-separated string)
   if (filter.tag) {
     const needle = filter.tag.toLowerCase();
     const raw = data.tags ?? data.tag;
@@ -155,7 +212,6 @@ function matchesFilter(data: Record<string, unknown>, filter: ManifestFilter): b
     if (!tags.includes(needle)) return false;
   }
 
-  // Author: match against 'author' or 'source' field (case-insensitive)
   if (filter.author) {
     const needle = filter.author.toLowerCase();
     const author = data.author;
@@ -165,14 +221,12 @@ function matchesFilter(data: Record<string, unknown>, filter: ManifestFilter): b
     if (!authorMatch && !sourceMatch) return false;
   }
 
-  // Since: card's 'created' OR 'modified' date >= filter date
   if (filter.since) {
     const created = toDateString(data.created);
     const modified = toDateString(data.modified);
     if (!(created >= filter.since || modified >= filter.since)) return false;
   }
 
-  // Before: card's 'created' OR 'modified' date < filter date
   if (filter.before) {
     const created = toDateString(data.created);
     const modified = toDateString(data.modified);
@@ -184,96 +238,72 @@ function matchesFilter(data: Record<string, unknown>, filter: ManifestFilter): b
   return true;
 }
 
-// --- Keyword search ---
-
 async function keywordSearch(
   query: string,
-  allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }>,
+  allCards: MetadataCard[],
   shouldPrefix: boolean,
   options: SearchOptions,
 ): Promise<SearchResult> {
-  const rawLimit = options.limit ?? DEFAULT_LIMIT;
-  const limit = rawLimit < 0 ? DEFAULT_LIMIT : rawLimit;
+  const limit = normalizeLimit(options.limit);
+  const { allMatchRegexes, countRegexes, lineRegex } = buildTokenRegexes(query);
 
-  const matchedCards: { slug: string; matchLine: string; matchCount: number; store: CardStore; dirPrefix: string }[] = [];
-
-  // Split query into tokens — ALL tokens must appear (AND logic)
-  const tokens = query.split(/\s+/).filter(Boolean);
-  const escapedTokens = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const matchedCards: Array<{ card: MetadataCard; matchLine: string; matchCount: number }> = [];
 
   for (const card of allCards) {
-    const raw = await card.store.readCard(card.slug);
-    const { data, content } = parseFrontmatter(raw);
-    const title = String(data.title || card.slug);
-    const searchText = title + "\n" + content;
+    const searchText = card.title + "\n" + card.content;
 
-    // Every token must appear (case-insensitive)
-    const allMatch = escapedTokens.every((t) => new RegExp(t, "i").test(searchText));
-    if (!allMatch) continue;
+    if (!allMatchRegexes.every((regex) => regex.test(searchText))) continue;
 
-    // Count total token hits for ranking
     let matchCount = 0;
-    for (const t of escapedTokens) {
-      const hits = searchText.match(new RegExp(t, "gi"));
+    for (const regex of countRegexes) {
+      const hits = searchText.match(regex);
       if (hits) matchCount += hits.length;
     }
 
-    // Find first matching line (use first token for the preview line)
-    const lineRegex = new RegExp(escapedTokens[0], "i");
-    const bodyLines = content.split("\n");
-    const matchLine = bodyLines.find((l) => lineRegex.test(l))?.trim() || "";
-    matchedCards.push({ slug: card.slug, matchLine, matchCount, store: card.store, dirPrefix: card.dirPrefix });
+    const bodyLines = card.content.split("\n");
+    const matchLine = bodyLines.find((line) => lineRegex.test(line))?.trim() || "";
+    matchedCards.push({ card, matchLine, matchCount });
   }
 
   if (matchedCards.length === 0) return { output: "", exitCode: 0 };
 
-  // Sort by match count (most relevant first), take top N
   matchedCards.sort((a, b) => b.matchCount - a.matchCount);
   const topCards = matchedCards.slice(0, limit);
 
-  const results: string[] = [];
-  for (const matched of topCards) {
-    const raw = await matched.store.readCard(matched.slug);
-    const { data, content } = parseFrontmatter(raw);
-    const links = extractLinks(content);
-    const paragraphs = content.trim().split(/\n\n+/);
-    const firstParagraph = paragraphs[0]?.trim() || "";
+  const results = topCards.map(({ card, matchLine }) => {
+    if (options.compact) {
+      return formatCompactSearchResult({
+        slug: prefixedSlug(card, shouldPrefix),
+        title: card.title,
+        firstParagraph: "",
+        matchLine: null,
+        links: [],
+      });
+    }
 
-    const showMatchLine = matched.matchLine && !firstParagraph.includes(matched.matchLine) ? matched.matchLine : null;
-
-    const prefixedSlug = shouldPrefix ? `${matched.dirPrefix}/${matched.slug}` : matched.slug;
-
-    const item = {
-      slug: prefixedSlug,
-      title: String(data.title || matched.slug),
-      firstParagraph,
+    const presentation = toPresentationCard(card);
+    const showMatchLine = matchLine && !presentation.firstParagraph.includes(matchLine) ? matchLine : null;
+    return formatSearchResult({
+      slug: prefixedSlug(card, shouldPrefix),
+      title: card.title,
+      firstParagraph: presentation.firstParagraph,
       matchLine: showMatchLine,
-      links,
-    };
-
-    results.push(
-      options.compact
-        ? formatCompactSearchResult(item)
-        : formatSearchResult(item)
-    );
-  }
+      links: presentation.links,
+    });
+  });
 
   return { output: results.join(options.compact ? "\n" : "\n\n"), exitCode: 0, totalCount: matchedCards.length };
 }
 
-// --- Semantic search ---
-
 async function semanticSearch(
   query: string,
-  allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }>,
+  allCards: MetadataCard[],
   shouldPrefix: boolean,
   options: SearchOptions,
 ): Promise<SearchResult> {
-  const rawLimit = options.limit ?? DEFAULT_LIMIT;
-  const limit = rawLimit < 0 ? DEFAULT_LIMIT : rawLimit;
+  const limit = normalizeLimit(options.limit);
   if (limit === 0) return { output: "", exitCode: 0 };
 
-  // Resolve embedding provider
   let provider: EmbeddingProvider;
   if (options._embeddingProvider) {
     provider = options._embeddingProvider;
@@ -298,27 +328,21 @@ async function semanticSearch(
     }
   }
 
-  // Build / refresh embedding cache
   const memexHome = options.memexHome ?? "";
   const cache = new EmbeddingCache(memexHome, provider.model);
   await cache.load();
 
-  // embedCards works on a single store; iterate unique stores
   for (const { store: s } of groupByStore(allCards)) {
     await embedCards(s, provider, cache);
   }
   await cache.save();
 
-  // Embed the query
   const [queryVector] = await provider.embed([query]);
 
-  // Run keyword matching for hybrid scoring
-  const keywordScores = await computeKeywordScores(query, allCards);
+  const keywordScores = computeKeywordScores(query, allCards);
   const maxKw = keywordScores.size > 0 ? Math.max(...keywordScores.values()) : 0;
 
-  // Compute scores for all cards
-  type ScoredCard = { slug: string; store: CardStore; dirPrefix: string; score: number };
-  const scored: ScoredCard[] = [];
+  const scored: Array<{ card: MetadataCard; score: number }> = [];
 
   for (const card of allCards) {
     const entry = cache.get(card.slug);
@@ -327,68 +351,55 @@ async function semanticSearch(
     const semScore = cosineSimilarity(queryVector, entry.vector);
     const kwRaw = keywordScores.get(card.slug) ?? 0;
     const kwNormalized = maxKw > 0 ? kwRaw / maxKw : 0;
-
-    // Hybrid scoring: 0.7 * semantic + 0.3 * keywordNormalized
     const finalScore = kwRaw > 0
       ? 0.7 * semScore + 0.3 * kwNormalized
       : semScore;
 
-    scored.push({ slug: card.slug, store: card.store, dirPrefix: card.dirPrefix, score: finalScore });
+    scored.push({ card, score: finalScore });
   }
 
-  // Sort descending by score, take top N
   scored.sort((a, b) => b.score - a.score);
   const topCards = scored.slice(0, limit);
 
-  const results: string[] = [];
-  for (const card of topCards) {
-    const raw = await card.store.readCard(card.slug);
-    const { data, content } = parseFrontmatter(raw);
-    const links = extractLinks(content);
-    const paragraphs = content.trim().split(/\n\n+/);
-    const firstParagraph = paragraphs[0]?.trim() || "";
+  const results = topCards.map(({ card, score }) => {
+    if (options.compact) {
+      return formatCompactSearchResult({
+        slug: prefixedSlug(card, shouldPrefix),
+        title: card.title,
+        firstParagraph: "",
+        matchLine: null,
+        links: [],
+      }, score);
+    }
 
-    const prefixedSlug = shouldPrefix ? `${card.dirPrefix}/${card.slug}` : card.slug;
-
-    const item = {
-      slug: prefixedSlug,
-      title: String(data.title || card.slug),
-      firstParagraph,
+    const presentation = toPresentationCard(card);
+    return formatSearchResult({
+      slug: prefixedSlug(card, shouldPrefix),
+      title: card.title,
+      firstParagraph: presentation.firstParagraph,
       matchLine: null,
-      links,
-    };
-
-    results.push(
-      options.compact
-        ? formatCompactSearchResult(item, card.score)
-        : formatSearchResult(item)
-    );
-  }
+      links: presentation.links,
+    });
+  });
 
   return { output: results.join(options.compact ? "\n" : "\n\n"), exitCode: 0, totalCount: scored.length };
 }
 
-/** Compute keyword match counts per card slug (same logic as keyword search). */
-async function computeKeywordScores(
+function computeKeywordScores(
   query: string,
-  allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }>,
-): Promise<Map<string, number>> {
+  allCards: MetadataCard[],
+): Map<string, number> {
   const scores = new Map<string, number>();
-  const tokens = query.split(/\s+/).filter(Boolean);
-  const escapedTokens = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const { allMatchRegexes, countRegexes } = buildTokenRegexes(query);
 
   for (const card of allCards) {
-    const raw = await card.store.readCard(card.slug);
-    const { data, content } = parseFrontmatter(raw);
-    const title = String(data.title || card.slug);
-    const searchText = title + "\n" + content;
+    const searchText = card.title + "\n" + card.content;
 
-    const allMatch = escapedTokens.every((t) => new RegExp(t, "i").test(searchText));
-    if (!allMatch) continue;
+    if (!allMatchRegexes.every((regex) => regex.test(searchText))) continue;
 
     let matchCount = 0;
-    for (const t of escapedTokens) {
-      const hits = searchText.match(new RegExp(t, "gi"));
+    for (const regex of countRegexes) {
+      const hits = searchText.match(regex);
       if (hits) matchCount += hits.length;
     }
 
@@ -398,9 +409,8 @@ async function computeKeywordScores(
   return scores;
 }
 
-/** Deduplicate stores from allCards list. */
 function groupByStore(
-  allCards: Array<{ slug: string; store: CardStore; dirPrefix: string }>,
+  allCards: SearchCard[],
 ): Array<{ store: CardStore; dirPrefix: string }> {
   const seen = new Set<CardStore>();
   const result: Array<{ store: CardStore; dirPrefix: string }> = [];

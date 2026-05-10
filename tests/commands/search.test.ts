@@ -57,6 +57,21 @@ When JWT revoke fails, use cache as fallback. See [[jwt-migration]].`
     expect(result.output).toContain("Caching Strategy");
   });
 
+  it("lists titles with YAML-special characters correctly", async () => {
+    await writeFile(
+      join(tmpDir, "cards", "quoted-title.md"),
+      `---
+title: 'Auth: JWT # Notes'
+---
+Body`
+    );
+    store.invalidateCache();
+
+    const result = await searchCommand(store, undefined, { limit: 10 });
+    expect(result.output).toContain("quoted-title");
+    expect(result.output).toContain("Auth: JWT # Notes");
+  });
+
   it("searches cards matching query in body", async () => {
     const result = await searchCommand(store, "JWT");
     expect(result.output).toContain("## jwt-migration");
